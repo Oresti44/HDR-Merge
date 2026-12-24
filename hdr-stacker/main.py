@@ -1,94 +1,134 @@
 from pathlib import Path
+import sys
 import cv2
 import numpy as np
 
 folder = Path(__file__).parent
 
-SHADOWS = 0.55     # how much of the big light/dark difference is kept (lower = flatter, more HDR)
-DETAIL = 1.35      # local texture (1 = unchanged)
-COLOR = 1.20       # color strength (1 = unchanged)
-BRIGHTNESS = 0.80  # where the brightest areas land (0 to 1)
+
+def load_photos():
+    """Load every photo in the photos folder, darkest first."""
+    images = []
+    for path in sorted((folder / "photos").glob("*")):
+        if path.suffix.lower() in [".jpg", ".jpeg", ".png", ".tif", ".tiff"]:
+            image = cv2.imread(str(path))
+            if image is None:
+                raise SystemExit("Could not open " + path.name)
+            images.append(image)
+    if len(images) < 3:
+        raise SystemExit("Put 3 or more photos in the photos folder")
+    if len({i.shape for i in images}) > 1:
+        raise SystemExit("All photos must be the same size")
+    return sorted(images, key=lambda i: i.mean())
 
 
-def guided_blur(x, radius, eps):
-    """Blur that keeps strong edges, so there are no glowing halos."""
-    def box(v):
-        return cv2.boxFilter(v, -1, (2 * radius + 1, 2 * radius + 1))
-    mean = box(x)
-    var = box(x * x) - mean * mean
-    k = var / (var + eps)
-    return box(k) * x + box(mean - k * mean)
+def pick_boxes(image):
+    """Let the user drag boxes around moving things. Boxes are fractions of the picture."""
+    h, w = image.shape[:2]
+    scale = min(1.0, 1200 / w, 800 / h)
+    small = cv2.resize(image, None, fx=scale, fy=scale)
+    print("Drag a box, press Enter. Repeat for more. Press Esc when done.")
+    boxes = cv2.selectROIs("Box the things that should be sharp", small)
+    cv2.destroyAllWindows()
+    sh, sw = small.shape[:2]
+    return [(x / sw, y / sh, bw / sw, bh / sh) for x, y, bw, bh in boxes]
 
 
-# 1. Load every photo, darkest first
-images = []
-for path in sorted((folder / "photos").glob("*")):
-    if path.suffix.lower() in [".jpg", ".jpeg", ".png", ".tif", ".tiff"]:
-        image = cv2.imread(str(path))
-        if image is None:
-            raise SystemExit("Could not open " + path.name)
-        images.append(image)
-if len(images) < 2:
-    raise SystemExit("Put at least 2 photos in the photos folder")
-if len({i.shape for i in images}) > 1:
-    raise SystemExit("All photos must be the same size")
-images.sort(key=lambda i: i.mean())
-cv2.createAlignMTB().process(images, images)
+def keep_sharp(images, boxes):
+    """Inside each box, copy the darkest (fastest) photo into all the others."""
+    h, w = images[0].shape[:2]
+    mask = np.zeros((h, w), np.float32)
+    for x, y, bw, bh in boxes:
+        center = (int((x + bw / 2) * w), int((y + bh / 2) * h))
+        cv2.ellipse(mask, center, (int(bw * w / 2), int(bh * h / 2)), 0, 0, 360, 1.0, -1)
+    mask = cv2.GaussianBlur(mask, (0, 0), max(h, w) / 300)[:, :, None]
+    area = mask[:, :, 0] > 0.01
+    result = [images[0]]
+    for other in images[1:]:
+        # brighten or darken the sharp photo to match this one, one color at a time
+        patch = np.zeros_like(other)
+        for c in range(3):
+            source = images[0][:, :, c]
+            table = np.zeros(256, np.float32)
+            for v in range(256):
+                same = other[:, :, c][area & (source == v)]
+                table[v] = np.median(same) if same.size else (table[v - 1] if v else 0)
+            patch[:, :, c] = cv2.LUT(source, np.maximum.accumulate(table).astype(np.uint8))
+        result.append((other * (1 - mask) + patch * mask + 0.5).astype(np.uint8))
+    return result
 
-# 2. Turn pixel values back into amounts of light (undo the camera's gamma)
-linear = [(i.astype(np.float32) / 255) ** 2.2 for i in images]
 
-# 3. Work out how much more light each photo got than the darkest one
-exposure = [1.0]
-for n in range(1, len(images)):
-    a, b = images[n - 1], images[n]
-    ok = (a > 20) & (a < 235) & (b > 20) & (b < 235)
-    ratio = np.median(linear[n][ok] / linear[n - 1][ok]) if ok.any() else 2.0
-    exposure.append(exposure[-1] * float(ratio))
+def fuse(images):
+    """Blend the photos, trusting each one only where it is well exposed."""
+    weights = []
+    for n, image in enumerate(images):
+        v = image.astype(np.float32) / 255
+        gray = cv2.cvtColor(v, cv2.COLOR_BGR2GRAY)
+        good = np.exp(-((gray - 0.45) ** 2) / (2 * 0.2 ** 2))  # not too dark or bright
+        good *= np.clip((0.98 - gray) / 0.10, 0, 1)  # ignore blown-out pixels
+        good *= 0.5 + v.max(axis=2) - v.min(axis=2)  # prefer colorful pixels
+        if n == 0:  # the darkest photo is the backup for very bright places
+            good += 0.02 * np.clip((gray - 0.4) / 0.3, 0, 1)
+        if n == len(images) - 1:  # the brightest is the backup for very dark places
+            good += 0.02 * np.clip((0.4 - gray) / 0.3, 0, 1)
+        weights.append(good.astype(np.float32) + 1e-6)
+    total = sum(weights)
+    weights = [w / total for w in weights]
 
-# 4. Merge: each pixel trusts the photos where it is not too dark or too bright
-total = np.zeros_like(linear[0])
-weights = np.zeros(linear[0].shape[:2], np.float32)
-for n, (image, light, t) in enumerate(zip(images, linear, exposure)):
-    v = image.astype(np.float32) / 255
-    w = np.clip(1 - (2 * v.max(axis=2) - 1) ** 8, 0, 1)
-    if n == 0:  # darkest photo is the backup for very bright spots
-        w = np.where(v.max(axis=2) > 0.5, 1.0, w)  # even if clipped, it is our best guess
-    if n == len(images) - 1:  # brightest is the backup for very dark spots
-        w = np.where(v.max(axis=2) < 0.5, 1.0, w)
-    w = w.astype(np.float32) + 1e-6
-    total += light / t * w[:, :, None]
-    weights += w
-hdr = total / weights[:, :, None]
+    # Blend at many scales (big shapes and small details), so there are no seams
+    levels = int(np.log2(min(images[0].shape[:2]))) - 3
+    blended = None
+    for image, weight in zip(images, weights):
+        pic = [image.astype(np.float32) / 255]
+        wei = [weight]
+        for _ in range(levels):
+            pic.append(cv2.pyrDown(pic[-1]))
+            wei.append(cv2.pyrDown(wei[-1]))
+        layers = [pic[i] - cv2.pyrUp(pic[i + 1], dstsize=pic[i].shape[1::-1]) for i in range(levels)]
+        layers.append(pic[-1])
+        layers = [layer * w[:, :, None] for layer, w in zip(layers, wei)]
+        blended = layers if blended is None else [a + b for a, b in zip(blended, layers)]
+    out = blended[-1]
+    for layer in reversed(blended[:-1]):
+        out = cv2.pyrUp(out, dstsize=layer.shape[1::-1]) + layer
+    return np.clip(out, 0, 1).astype(np.float32)
 
-# 5. Tone map: squeeze the big light differences, keep the small details
-lum = hdr @ np.array([0.07, 0.72, 0.21], np.float32)
-log_lum = np.log10(lum + 1e-6)
-radius = max(lum.shape) // 60
-base = guided_blur(log_lum, radius, 0.12)
-detail = log_lum - base
-low, high = np.percentile(base, [1, 99.5])
-squeeze = min(1.0, SHADOWS * 3.0 / (high - low))
-new_log = (base - high) * squeeze + detail * DETAIL + np.log10(BRIGHTNESS ** 2.2)
-new_lum = 10 ** new_log
 
-# 6. Put the color back and convert to a normal image
-color = np.clip(hdr / (lum[:, :, None] + 1e-6), 0, 8) ** (0.9 * COLOR)
-out = color * new_lum[:, :, None]
-# roll off bright areas smoothly so they don't clip to white
-knee = 0.6
-peak = out.max(axis=2, keepdims=True)
-soft = np.where(peak > knee, knee + (1 - knee) * (1 - np.exp(-(peak - knee) / (1 - knee))), peak)
-out = out * soft / (peak + 1e-6)
-out = np.clip(out, 0, 1) ** (1 / 2.2)
+def finish(merged):
+    """Gentle automatic adjustments, based on what the merged picture looks like."""
+    L, a, b = cv2.split(cv2.cvtColor(merged, cv2.COLOR_BGR2LAB))
+    L = L / 100
+    size = max(L.shape)
 
-# 7. If the picture is dim overall, lift the midtones a little
-middle = float(np.median(out.max(axis=2)))
-out = out ** float(np.clip(np.log(0.44) / np.log(middle), 0.85, 1.0))
+    black = min(float(np.percentile(L, 0.5)), 0.08)
+    white = max(float(np.percentile(L, 99.8)), 0.90)
+    L = np.clip((L - black) / (white - black), 0, 1)
 
-# 8. Set the black point so the picture doesn't look washed out
-black = 0.9 * float(np.percentile(out.min(axis=2), 1))
-out = np.clip((out - black) / (1 - black), 0, 1)
+    # lift shadows only as much as the scene needs
+    lift = float(np.clip((0.35 - np.percentile(L, 40)) * 0.6, 0, 0.18))
+    L = L + lift * np.sqrt(L) * (1 - L) ** 3
 
-cv2.imwrite(str(folder / "result.jpg"), (out * 255 + 0.5).astype(np.uint8))
-print("Saved result.jpg")
+    # soft depth, without harsh edges
+    L = L + 0.20 * (L - cv2.GaussianBlur(L, (0, 0), size / 60))
+
+    # roll off the highlights so bright areas stay creamy
+    knee = 0.75
+    L = np.where(L > knee, knee + 0.21 * (1 - np.exp(-(L - knee) / 0.21)), L)
+    L = np.clip(L, 0, 1).astype(np.float32)
+
+    chroma = np.sqrt(a * a + b * b)
+    boost = float(np.clip((30 - chroma.mean()) / 80, 0.05, 0.30))
+    gain = (1 + boost * np.clip(1 - chroma / 60, 0, 1)).astype(np.float32)
+    out = cv2.cvtColor(cv2.merge([L * 100, a * gain, b * gain]), cv2.COLOR_LAB2BGR)
+    return np.clip(out * 255 + 0.5, 0, 255).astype(np.uint8)
+
+
+if __name__ == "__main__":
+    images = load_photos()
+    cv2.createAlignMTB().process(images, images)
+    if "--sharp" in sys.argv:
+        boxes = pick_boxes(images[len(images) // 2])
+        if boxes:
+            images = keep_sharp(images, boxes)
+    cv2.imwrite(str(folder / "result.jpg"), finish(fuse(images)), [cv2.IMWRITE_JPEG_QUALITY, 95])
+    print(f"Merged {len(images)} photos -> result.jpg")
