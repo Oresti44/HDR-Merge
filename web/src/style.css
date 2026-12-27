@@ -1,0 +1,23 @@
+body {
+  font-family: system-ui, sans-serif;
+  background: #111;
+  color: #eee;
+  margin: 0;
+}
+main {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 24px;
+}
+button {
+  padding: 8px 20px;
+  margin-left: 8px;
+}
+img {
+  display: block;
+  max-width: 100%;
+  margin-bottom: 12px;
+}
+a {
+  color: #8cf;
+}
